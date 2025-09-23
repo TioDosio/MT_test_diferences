@@ -1,11 +1,11 @@
 import datetime
 import os
-from utils import create_output_dir, create_dataset, load_config, joint2traj, recover_traj, loc2traj, batch_process_coords
-from models import create_loc_model, create_traj_model
+from code.utils import create_output_dir, create_dataset, load_config, joint2traj, recover_traj, loc2traj, batch_process_coords
+from code.models import create_loc_model, create_traj_model
 import sys
 sys.path.append('..')
-from train.losses import compute_ADE_FDE
-from data import KeypointsDataset
+from code.train.losses import compute_ADE_FDE
+from code.data import KeypointsDataset
 import torch
 import numpy as np
 import random
@@ -16,20 +16,19 @@ import time
 import copy
 from collections import defaultdict
 
-
 class Evaluator:
-    def __init__(self, args):
+    def __init__(self): 
 
-        self.eval_mode = args.eval_mode
-        self.r_seed = args.r_seed
-        self.bs = args.bs
-        self.obs = args.obs
-        self.pred = args.pred
-        self.loc_cfg_path = args.loc_cfg
-        self.traj_cfg_path = args.traj_cfg
-        self.joints_folder = args.joints_folder
-        self.load_loc = args.load_loc
-        self.load_traj = args.load_traj
+        self.eval_mode = "traj_pred"
+        self.r_seed = 42
+        self.bs = 1
+        self.obs = 10
+        self.pred = 10
+        self.loc_cfg_path = "code/configs/localization.yaml"
+        self.traj_cfg_path = "code/configs/traj_pred.yaml"
+        self.joints_folder = "code/real_time_data/"
+        self.load_loc = "checkpoints/loc/best_loc_model.pth"
+        self.load_traj = "checkpoints/traj_pred/best_traj_model.pth"
 
         # select device
         use_cuda = torch.cuda.is_available()
@@ -56,20 +55,6 @@ class Evaluator:
                 self.traj_config["DEVICE"] = f"cuda:{torch.cuda.current_device()}"
             else:
                 self.traj_config["DEVICE"] = "cpu"
- 
-
-
-        # Dataloader
-        print(">>> creating dataloaders")
-        self.dic_jo = create_dataset(self.joints_folder)
-        self.dataloaders = {phase: DataLoader(KeypointsDataset(self.dic_jo, phase=phase),
-                                            batch_size=self.bs, shuffle=False) for phase in ['test']} #dict to store dataloaders
-        self.dataset_sizes = {phase: len(KeypointsDataset(self.dic_jo, phase=phase))
-                            for phase in ['test']}
-
-        print('Sizes of the dataset: {}'.format(self.dataset_sizes))
-
-
         # create models
         if self.eval_mode in ["loc", "traj_pred"]:
             self.loc_model = create_loc_model(self.loc_config)
@@ -86,56 +71,12 @@ class Evaluator:
             print(">>> Total params: {:.3f}M".format(self.total_parameters / 1000000.0))
 
 
-    def evaluate_loc(self):
-
-        # Average distance on training and test set after unnormalizing
-        self.loc_model.eval()
-        dataset = KeypointsDataset(self.dic_jo, phase='test')         
-
-        size_eval = len(dataset) 
-        size_eval_seq = size_eval * (self.obs + self.pred) 
-        start = 0
-        epoch_ade = 0
-        epoch_fde = 0
-        epoch_traj_count = 0
-
-
-        with torch.no_grad():
-            for end in range(self.bs, size_eval + self.bs, self.bs):
-                end = end if end < size_eval else size_eval
-                inputs, labels, _, _, ego_pose, camera_pose, traj_3d_ego, _, _ = dataset[start:end]
-                
-                labels = labels.to(self.device)
-                batch_size, seq_length, _ = inputs.size()
-                labels = labels.view(batch_size * seq_length, -1) # 3d localization (10)
-
-                
-                scene_train_real_ped, scene_train_mask, padding_mask = joint2traj(inputs)
-
-                traj_3d_ego = traj_3d_ego.to(self.device)
-                scene_train_real_ped = scene_train_real_ped.to(self.loc_config["DEVICE"])
-                scene_train_mask = scene_train_mask.to(self.loc_config["DEVICE"])
-                padding_mask = padding_mask.to(self.loc_config["DEVICE"])
-
-                scene_train_real_ped = scene_train_real_ped[:,0,:,:,:]
-                scene_train_mask = scene_train_mask[:,0,:,:]
-
-                start = end
-
-                # Forward pass
-                outputs = self.loc_model(scene_train_real_ped, padding_mask)
-                ade, fde, traj_count = compute_ADE_FDE(outputs, ego_pose, camera_pose, traj_3d_ego, batch_size)
-                epoch_ade += ade
-                epoch_fde += fde
-                epoch_traj_count += traj_count
-        
-
-        epoch_ade = epoch_ade / epoch_traj_count
-        epoch_fde = epoch_fde / epoch_traj_count
-        print(f"ADE: {epoch_ade}, FDE: {epoch_fde}")
-
-
-    def evaluate_traj_pred(self):
+    def evaluate_traj_pred(self, debug, X, Y, names, kps, boxes_3d, boxes_2d, K, ego_pose, camera_pose, traj_3d_ego, image_path):
+        # Dataloader
+        print(">>> creating dataloaders")
+        self.dic_jo = create_dataset(debug, X, Y, names, kps, boxes_3d, boxes_2d, K, ego_pose, camera_pose, traj_3d_ego, image_path)
+        self.dataloaders = {phase: DataLoader(KeypointsDataset(self.dic_jo, phase=phase),
+                                            batch_size=self.bs, shuffle=False) for phase in ['test']} #dict to store dataloaders
 
         self.loc_model.eval()
         self.traj_model.eval()
@@ -202,39 +143,50 @@ class Evaluator:
 
                 obs_pred_ls.append(obs_pred)
                 gt_traj_ls.append(traj_3d_ego.cpu().numpy()[0,:,:2])
+                
+                if debug:
+                    # Debug information
+                    print(f"Debug - out_joints shape: {out_joints.shape}")
+                    print(f"Debug - pred_joints shape: {pred_joints.shape}")
+                    print(f"Debug - self.pred: {self.pred}")
 
+                    for k in range(len(out_joints)):
 
-                for k in range(len(out_joints)):
+                        person_out_joints = out_joints[k,:,0:1]
+                        person_pred_joints = pred_joints[k,:,0:1]
 
-                    person_out_joints = out_joints[k,:,0:1]
-                    person_pred_joints = pred_joints[k,:,0:1]
+                        gt_xy = person_out_joints[:,0,:2]
+                        pred_xy = person_pred_joints[:,0,:2]
+                        
+                        # Ensure we don't exceed the available data length
+                        min_len = min(len(gt_xy), len(pred_xy), self.pred)
+                        sum_ade = 0
 
-                    gt_xy = person_out_joints[:,0,:2]
-                    pred_xy = person_pred_joints[:,0,:2]
-                    sum_ade = 0
-
-                    for t in range(self.pred):
-                        d1 = (gt_xy[t,0].detach().cpu().numpy() - pred_xy[t,0].detach().cpu().numpy())
-                        d2 = (gt_xy[t,1].detach().cpu().numpy() - pred_xy[t,1].detach().cpu().numpy())
-                    
-                        dist_ade = [d1,d2]
-                        sum_ade += np.linalg.norm(dist_ade)
-                    
-                    sum_ade /= self.pred
-                    ade_batch += sum_ade
-                    d3 = (gt_xy[-1,0].detach().cpu().numpy() - pred_xy[-1,0].detach().cpu().numpy())
-                    d4 = (gt_xy[-1,1].detach().cpu().numpy() - pred_xy[-1,1].detach().cpu().numpy())
-                    dist_fde = [d3,d4]
-                    scene_fde = np.linalg.norm(dist_fde)
-
-                    fde_batch += scene_fde
-                    total_samples += 1
+                        for t in range(min_len):
+                            d1 = (gt_xy[t,0].detach().cpu().numpy() - pred_xy[t,0].detach().cpu().numpy())
+                            d2 = (gt_xy[t,1].detach().cpu().numpy() - pred_xy[t,1].detach().cpu().numpy())
+                        
+                            dist_ade = [d1,d2]
+                            sum_ade += np.linalg.norm(dist_ade)
+                        
+                        sum_ade /= min_len if min_len > 0 else 1
+                        ade_batch += sum_ade
+                        
+                        # FDE calculation with bounds checking
+                        if min_len > 0:
+                            last_idx = min_len - 1
+                            d3 = (gt_xy[last_idx,0].detach().cpu().numpy() - pred_xy[last_idx,0].detach().cpu().numpy())
+                            d4 = (gt_xy[last_idx,1].detach().cpu().numpy() - pred_xy[last_idx,1].detach().cpu().numpy())
+                            dist_fde = [d3,d4]
+                            scene_fde = np.linalg.norm(dist_fde)
+                            fde_batch += scene_fde
+                        
+                        total_samples += 1
                 
                 batch_id+=1
+            if debug:
+                ade_avg = ade_batch/total_samples
+                fde_avg = fde_batch/total_samples
+                print(f"ADE: {ade_avg}, FDE: {fde_avg}")
 
-            ade_avg = ade_batch/total_samples
-            fde_avg = fde_batch/total_samples
-
-            print(f"ADE: {ade_avg}, FDE: {fde_avg}")
-          
-            return ade_avg, fde_avg
+            return obs_pred_ls, gt_traj_ls, pred_outputs
